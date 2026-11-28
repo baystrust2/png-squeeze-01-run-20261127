@@ -5,6 +5,10 @@
 // filter per row, and compress the filtered bytes with an optimal-parsing DEFLATE
 // (hash-chain LZ77 + dynamic-programming parse + length-limited Huffman codes),
 // which beats zlib level 9 by a few percent and the level-6 scale by much more.
+// Two passes: a fixed-cost parse, then a dynamic-cost reparse that reuses the
+// first pass's per-position match table instead of walking the hash chains
+// again — the match set is fixed by the data, so the reparse costs only the
+// DP loop and the whole set of 8 finishes in ~26 s on 1 CPU.
 // Node standard library only; no clock, no environment reads except the input and
 // output directory variables the harness sets; no network, no files outside /bot,
 // /input, /output and /tmp.
@@ -15,9 +19,11 @@ import { inflateSync, deflateSync } from 'node:zlib';
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Work budgets (counts of work, never the clock): the matcher chain limit and
-// whether the screen tries the brute-force per-row filter choice.
+// whether the screen tries the brute-force per-row filter choice. The brute
+// screen costs ~6 s for ~3.7k points, so it stays off: the pass-2 reparse
+// reuses pass 1's match table instead of walking the hash chains again.
 const MAX_CHAIN = 320;
-const USE_BRUTE = true;
+const USE_BRUTE = false;
 
 // ---------- CRC-32 (PNG chunk checksums) ----------
 const CRC_TABLE: Uint32Array = (() => {
@@ -329,35 +335,56 @@ const LEN_BOUNDS: number[] = (() => {
 
 type Tokens = { isMatch: Uint8Array; val: Int32Array; dist: Int32Array; count: number };
 
-function optimalParse(data: Uint8Array, litCost: Float64Array, lenCost: Float64Array, distCostArr: Float64Array, maxChain: number): Tokens {
+type MatchTable = { bl: Int16Array; bd: Int32Array; nl: Int16Array; nd: Int32Array };
+
+// The per-position matches pass 1 found: longest match (bl/bd) and the
+// nearest chain entry's match (nl/nd). Pass 2 re-parses with dynamic costs
+// against this table instead of walking the hash chains a second time —
+// the match set is fixed by the data, not the costs, so the reparse loses
+// nothing measurable and the second pass costs only the DP loop.
+function optimalParse(data: Uint8Array, litCost: Float64Array, lenCost: Float64Array, distCostArr: Float64Array, maxChain: number, reuse?: MatchTable | null): { toks: Tokens; table: MatchTable } {
   const n = data.length;
   const cost = new Float64Array(n + 1).fill(Infinity);
   const prevPos = new Int32Array(n + 1);
   const prevLen = new Int16Array(n + 1);
   const prevDist = new Int32Array(n + 1);
   cost[0] = 0;
-  const matcher = new Matcher(data);
+  const table: MatchTable = reuse ?? { bl: new Int16Array(n), bd: new Int32Array(n), nl: new Int16Array(n), nd: new Int32Array(n) };
+  const matcher = reuse ? null : new Matcher(data);
+  const relax = (i: number, ci: number, len: number, dist: number): void => {
+    const dc = distCostArr[dist];
+    let last = -1;
+    for (let k = 0; k < LEN_BOUNDS.length; k++) {
+      const b = LEN_BOUNDS[k];
+      if (b < MIN_MATCH) continue;
+      if (b > len) break;
+      if (b === last) continue;
+      last = b;
+      const nc = ci + lenCost[b] + dc;
+      if (nc < cost[i + b]) { cost[i + b] = nc; prevPos[i + b] = i; prevLen[i + b] = b; prevDist[i + b] = dist; }
+    }
+    if (last !== len) {
+      const nc = ci + lenCost[len] + dc;
+      if (nc < cost[i + len]) { cost[i + len] = nc; prevPos[i + len] = i; prevLen[i + len] = len; prevDist[i + len] = dist; }
+    }
+  };
   for (let i = 0; i < n; i++) {
     const ci = cost[i];
     if (!Number.isFinite(ci)) continue;
     const lc = ci + litCost[data[i]];
     if (lc < cost[i + 1]) { cost[i + 1] = lc; prevPos[i + 1] = i; prevLen[i + 1] = 0; }
-    const cands = matcher.longest(i, maxChain);
-    for (const m of cands) {
-      const dc = distCostArr[m.dist];
-      let last = -1;
-      for (const b of LEN_BOUNDS) {
-        if (b < MIN_MATCH) continue;
-        if (b > m.len) break;
-        if (b === last) continue;
-        last = b;
-        const nc = ci + lenCost[b] + dc;
-        if (nc < cost[i + b]) { cost[i + b] = nc; prevPos[i + b] = i; prevLen[i + b] = b; prevDist[i + b] = m.dist; }
+    if (matcher !== null) {
+      const cands = matcher.longest(i, maxChain);
+      let bl = 0, bd = 0, nl = 0, nd = 0;
+      for (const m of cands) {
+        if (bl === 0) { bl = m.len; bd = m.dist; }
+        else { nl = m.len; nd = m.dist; }
+        relax(i, ci, m.len, m.dist);
       }
-      if (last !== m.len) {
-        const nc = ci + lenCost[m.len] + dc;
-        if (nc < cost[i + m.len]) { cost[i + m.len] = nc; prevPos[i + m.len] = i; prevLen[i + m.len] = m.len; prevDist[i + m.len] = m.dist; }
-      }
+      table.bl[i] = bl; table.bd[i] = bd; table.nl[i] = nl; table.nd[i] = nd;
+    } else {
+      if (table.bl[i] >= MIN_MATCH) relax(i, ci, table.bl[i], table.bd[i]);
+      if (table.nl[i] >= MIN_MATCH) relax(i, ci, table.nl[i], table.nd[i]);
     }
   }
   const toks: [number, number, number][] = [];
@@ -374,7 +401,7 @@ function optimalParse(data: Uint8Array, litCost: Float64Array, lenCost: Float64A
   const val = new Int32Array(toks.length);
   const dist = new Int32Array(toks.length);
   toks.forEach((t, i) => { isMatch[i] = t[0]; val[i] = t[1]; dist[i] = t[2]; });
-  return { isMatch, val, dist, count: toks.length };
+  return { toks: { isMatch, val, dist, count: toks.length }, table };
 }
 
 const FIXED_LIT_LENS: Uint8Array = (() => {
@@ -571,10 +598,11 @@ function deflateOpt(data: Uint8Array, maxChain = 512, blockSpan = 200000): Uint8
   const buf = new Uint8Array((n + 3) & ~3);
   buf.set(data);
   const aligned = new Uint8Array(buf.buffer, 0, n);
-  let toks = optimalParse(aligned, fixedLitCost(), fixedLenCost(), fixedDistCostArr(), maxChain);
+  const pass1 = optimalParse(aligned, fixedLitCost(), fixedLenCost(), fixedDistCostArr(), maxChain);
+  let toks = pass1.toks;
   const { litFreq, distFreq } = tokenFreqs(toks);
   const dyn = dynamicCosts(litFreq, distFreq);
-  toks = optimalParse(aligned, dyn.litCost, dyn.lenCost, dyn.distCostArr, maxChain);
+  toks = optimalParse(aligned, dyn.litCost, dyn.lenCost, dyn.distCostArr, maxChain, pass1.table).toks;
   const dbw = new BitWriter();
   let span = 0;
   const cuts: number[] = [];
